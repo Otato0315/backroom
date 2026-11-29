@@ -12,6 +12,8 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <numeric>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -74,25 +76,25 @@ void processInput(GLFWwindow* window, const Maze& m, float dt)
 
 // ---------- 灯光状态：坏灯频闪 + 偶发整体变暗(低恐) ----------
 struct LightState {
-    bool broken[32];
-    float on[32];
+    std::vector<char> broken;
+    std::vector<float> on;
 };
 
 void initLightStates(LightState& ls, const Maze& m, unsigned seed)
 {
     int count = (int)m.lights.size();
-    for (int i = 0; i < 32; i++) {
+    ls.broken.resize(count);
+    ls.on.assign(count, 1.0f);
+    for (int i = 0; i < count; i++) {
         unsigned h = seed * 2654435761u + (unsigned)i * 97u;
         h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
         ls.broken[i] = (h % 100u) < 22u; // 约22%的灯是坏灯
-        ls.on[i] = 1.0f;
     }
-    (void)count;
 }
 
-void updateLightStates(LightState& ls, const Maze& m, float t, float& dim, float tint[3])
+void updateLightStates(LightState& ls, float t, float& dim, float tint[3])
 {
-    int count = (int)m.lights.size();
+    int count = (int)ls.on.size();
     for (int i = 0; i < count; i++) {
         if (ls.broken[i]) {
             float s = sinf(t * 11.0f + i * 7.0f) + sinf(t * 23.7f + i * 3.1f);
@@ -105,7 +107,7 @@ void updateLightStates(LightState& ls, const Maze& m, float t, float& dim, float
     dim = 1.0f;
     float ph = fmodf(t, 53.0f);
     if (ph > 49.0f) dim = 1.0f - 0.75f * sinf((ph - 49.0f) / 4.0f * 3.14159265f);
-    // 整体色温极缓慢漂移，营造不适但说不出原因的压抑感
+    // 整体色温极缓慢漂移
     tint[0] = 1.0f + 0.03f * sinf(t * 0.07f);
     tint[1] = 1.0f + 0.02f * sinf(t * 0.05f + 2.0f);
     tint[2] = 1.0f + 0.04f * sinf(t * 0.03f + 4.0f);
@@ -134,7 +136,6 @@ bool saveBmp(const char* path, int w, int h)
     hdr[34] = imgSize;
     f.write((char*)hdr, 54);
     std::vector<unsigned char> row(rowSize, 0);
-    // glReadPixels首行是图像底部，BMP(正高度)首行也是底部，直接顺序写
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             unsigned char* s = &px[((size_t)y * w + x) * 3];
@@ -181,10 +182,10 @@ int main(int argc, char** argv)
     }
     const MazeStats& st = maze.stats;
     std::cout << "[maze] seed=" << (int)seed << " attempts=" << st.attempts << std::endl;
-    std::cout << "[maze] corridors=" << st.corridors << " corners=" << st.corners
-        << " branches=" << st.branches << " ramps=" << st.ramps << " rooms=" << st.rooms << std::endl;
     std::cout << "[maze] floorCells=" << st.floorCells << " reachable=" << st.reachable
-        << " lights=" << st.lights << std::endl;
+        << " junctions=" << st.junctions << " deadEnds=" << st.deadEnds << std::endl;
+    std::cout << "[maze] ramps=" << st.ramps << " rooms=" << st.rooms
+        << " lights=" << st.lights << " darkCells=" << st.darkCells << std::endl;
 
     // 主场景网格
     std::vector<float> verts;
@@ -233,23 +234,26 @@ int main(int argc, char** argv)
     Shader sceneShader("shaders/scene.vert", "shaders/scene.frag");
     Shader mapShader("shaders/map.vert", "shaders/map.frag");
 
-    // 灯位置上传一次即可
-    int lightCount = (int)maze.lights.size();
-    if (lightCount > 32) lightCount = 32;
+    // 墙面标记上传一次
     sceneShader.use();
-    GLint posLoc = glGetUniformLocation(sceneShader.ID, "uLightPos");
-    std::vector<float> posArr(32 * 3, 0.0f);
-    for (int i = 0; i < lightCount; i++) {
-        posArr[i * 3 + 0] = maze.lights[i].x;
-        posArr[i * 3 + 1] = maze.lights[i].y;
-        posArr[i * 3 + 2] = maze.lights[i].z;
+    {
+        float mk[8 * 4] = { 0 };
+        int nm = (int)maze.marks.size(); if (nm > 8) nm = 8;
+        for (int i = 0; i < nm; i++) {
+            mk[i * 4 + 0] = (float)maze.marks[i].x;
+            mk[i * 4 + 1] = (float)maze.marks[i].z;
+            mk[i * 4 + 2] = (float)maze.marks[i].dir;
+            mk[i * 4 + 3] = (float)maze.marks[i].type;
+        }
+        glUniform4fv(glGetUniformLocation(sceneShader.ID, "uMarks"), 8, mk);
+        glUniform1i(glGetUniformLocation(sceneShader.ID, "uMarkCount"), nm);
     }
-    glUniform3fv(posLoc, 32, posArr.data());
-    glUniform1i(glGetUniformLocation(sceneShader.ID, "uLightCount"), lightCount);
 
     LightState ls;
     initLightStates(ls, maze, seed);
+    GLint posLoc = glGetUniformLocation(sceneShader.ID, "uLightPos");
     GLint onLoc = glGetUniformLocation(sceneShader.ID, "uLightOn");
+    GLint countLoc = glGetUniformLocation(sceneShader.ID, "uLightCount");
     GLint dimLoc = glGetUniformLocation(sceneShader.ID, "uDim");
     GLint tintLoc = glGetUniformLocation(sceneShader.ID, "uTint");
     GLint camLoc = glGetUniformLocation(sceneShader.ID, "uCamPos");
@@ -259,12 +263,15 @@ int main(int argc, char** argv)
     camera.Pitch = 0.0f;
     camera.MovementSpeed = 3.2f;
 
-    const float MAP_RANGE = 26.0f; // 小地图显示半径(米)
+    const float MAP_RANGE = 30.0f; // 小地图显示半径(米)
     const int MAP_PX = 240;
 
+    // 每帧挑选距相机最近的32盏灯上传
+    std::vector<int> lightOrder(maze.lights.size());
+    std::vector<float> selPos(32 * 3), selOn(32);
     auto drawAll = [&](float t) {
         float dim; float tint[3];
-        updateLightStates(ls, maze, t, dim, tint);
+        updateLightStates(ls, t, dim, tint);
 
         glClearColor(0.04f, 0.04f, 0.045f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -276,7 +283,25 @@ int main(int argc, char** argv)
             (float)scrWidth / (float)scrHeight, 0.1f, 300.0f);
         sceneShader.setMat4("view", view);
         sceneShader.setMat4("projection", projection);
-        glUniform1fv(onLoc, 32, ls.on);
+
+        std::iota(lightOrder.begin(), lightOrder.end(), 0);
+        float px = camera.Position.x, pz = camera.Position.z;
+        std::sort(lightOrder.begin(), lightOrder.end(), [&](int a, int b) {
+            float dax = maze.lights[a].x - px, daz = maze.lights[a].z - pz;
+            float dbx = maze.lights[b].x - px, dbz = maze.lights[b].z - pz;
+            return dax * dax + daz * daz < dbx * dbx + dbz * dbz;
+        });
+        int nsel = std::min((int)lightOrder.size(), 32);
+        for (int i = 0; i < nsel; i++) {
+            int li = lightOrder[i];
+            selPos[i * 3 + 0] = maze.lights[li].x;
+            selPos[i * 3 + 1] = maze.lights[li].y;
+            selPos[i * 3 + 2] = maze.lights[li].z;
+            selOn[i] = ls.on[li];
+        }
+        glUniform3fv(posLoc, 32, selPos.data());
+        glUniform1fv(onLoc, 32, selOn.data());
+        glUniform1i(countLoc, nsel);
         glUniform1f(dimLoc, dim);
         glUniform3f(tintLoc, tint[0], tint[1], tint[2]);
         glUniform3f(camLoc, camera.Position.x, camera.Position.y, camera.Position.z);
@@ -292,7 +317,6 @@ int main(int argc, char** argv)
         float scale = 1.0f / MAP_RANGE;
         glUniform1f(glGetUniformLocation(mapShader.ID, "uScale"), scale);
 
-        // 动态层：底色大四边形 + 玩家三角标
         glBindVertexArray(dynVAO);
         glBindBuffer(GL_ARRAY_BUFFER, dynVBO);
         float cx = camera.Position.x, cz = camera.Position.z;
@@ -325,65 +349,62 @@ int main(int argc, char** argv)
     };
 
     if (shotMode) {
-        // 截图模式：6个机位，各渲染约1.5秒后保存BMP
-        struct View { glm::vec3 pos; float yaw; };
+        struct View { glm::vec3 pos; float yaw; float pitch = 0.0f; };
         std::vector<View> views;
 
-        views.push_back({ maze.spawn, maze.spawnYaw }); // 1 出生走廊
+        views.push_back({ maze.spawn, maze.spawnYaw }); // 1 出生点路口
 
-        // 2 上坡视角：找坡道格，站在低处一端朝坡上看
-        for (int i = 0; i < Maze::GW * Maze::GH && views.size() < 2; i++) {
-            const Cell& c = maze.cells[i];
-            if (c.type != 2) continue;
-            int cx = i % Maze::GW, cz = i / Maze::GW;
-            int ddx = c.rampDir == 0 ? 1 : (c.rampDir == 1 ? -1 : 0);
-            int ddz = c.rampDir == 2 ? 1 : (c.rampDir == 3 ? -1 : 0);
-            float px = (cx - ddx + 0.5f) * Maze::CELL, pz = (cz - ddz + 0.5f) * Maze::CELL;
-            views.push_back({ glm::vec3(px, maze.floorAt(px, pz) + Maze::EYE, pz),
-                              (float)(std::atan2(ddz, ddx) * 180.0 / 3.14159265) });
-        }
-        // 3 转角：找一个轴向混合且被多条走廊覆盖的格子
-        for (int i = 0; i < Maze::GW * Maze::GH && views.size() < 3; i++) {
-            const Cell& c = maze.cells[i];
-            if (c.type == 1 && c.axes == 3 && c.owner >= 2) {
-                int cx = i % Maze::GW, cz = i / Maze::GW;
-                float px = (cx + 0.5f) * Maze::CELL, pz = (cz + 0.5f) * Maze::CELL;
-                views.push_back({ glm::vec3(px, maze.floorAt(px, pz) + Maze::EYE, pz), 0.0f });
+        { View v2{ maze.rampShot, maze.rampYaw }; v2.pitch = 8.0f; views.push_back(v2); } // 2 坡底仰视
+
+        // 3 三岔路口
+        {
+            bool found = false;
+            static const int DX4[4] = { 1, -1, 0, 0 }, DZ4[4] = { 0, 0, 1, -1 };
+            for (int i = 0; i < Maze::GW * Maze::GH && !found; i++) {
+                if (maze.cells[i].type != 1) continue;
+                int x = i % Maze::GW, z = i / Maze::GW;
+                int nb = 0, fx = 1, fz = 0;
+                for (int s = 0; s < 4; s++) {
+                    int nx2 = x + DX4[s], nz2 = z + DZ4[s];
+                    if (maze.inBounds(nx2, nz2) && maze.cells[maze.id(nx2, nz2)].type != 0) {
+                        nb++;
+                        if (nb == 1) { fx = DX4[s]; fz = DZ4[s]; }
+                    }
+                }
+                if (nb >= 3) {
+                    float vx = (x + 0.5f) * Maze::CELL, vz = (z + 0.5f) * Maze::CELL;
+                    views.push_back({ glm::vec3(vx, maze.floorAt(vx, vz) + Maze::EYE, vz),
+                                      (float)(std::atan2(fz, fx) * 180.0 / 3.14159265) });
+                    found = true;
+                }
             }
         }
         // 4 房间
-        if (!maze.roomCenters.empty() && views.size() < 4) {
+        if (!maze.roomCenters.empty()) {
             glm::vec2 rc = maze.roomCenters[0];
-            float px = (rc.x + 0.5f) * Maze::CELL, pz = (rc.y + 0.5f) * Maze::CELL;
-            views.push_back({ glm::vec3(px, maze.floorAt(px, pz) + Maze::EYE, pz), maze.spawnYaw });
+            float vx = (rc.x + 0.5f) * Maze::CELL, vz = (rc.y + 0.5f) * Maze::CELL;
+            views.push_back({ glm::vec3(vx, maze.floorAt(vx, vz) + Maze::EYE, vz), maze.spawnYaw });
         }
-        // 5 最长走廊(看雾的纵深)
-        {
-            int bi = 0;
-            for (int i = 1; i < (int)maze.runs.size(); i++)
-                if (maze.runs[i].len > maze.runs[bi].len) bi = i;
-            const RunInfo& r = maze.runs[bi];
-            float px = (r.x + 0.5f) * Maze::CELL, pz = (r.z + 0.5f) * Maze::CELL;
-            views.push_back({ glm::vec3(px, maze.floorAt(px, pz) + Maze::EYE, pz),
-                              (float)(std::atan2(r.dz, r.dx) * 180.0 / 3.14159265) });
-        }
-        // 6 下坡视角：站上坡道顶端往回看
-        for (int i = 0; i < Maze::GW * Maze::GH && views.size() < 6; i++) {
-            const Cell& c = maze.cells[i];
-            if (c.type != 2) continue;
-            int cx = i % Maze::GW, cz = i / Maze::GW;
-            int ddx = c.rampDir == 0 ? 1 : (c.rampDir == 1 ? -1 : 0);
-            int ddz = c.rampDir == 2 ? 1 : (c.rampDir == 3 ? -1 : 0);
-            float px = (cx + ddx + 0.5f) * Maze::CELL, pz = (cz + ddz + 0.5f) * Maze::CELL;
-            views.push_back({ glm::vec3(px, maze.floorAt(px, pz) + Maze::EYE, pz),
-                              (float)(std::atan2(-ddz, -ddx) * 180.0 / 3.14159265) });
+        // 5 全黑区入口，朝黑暗里看
+        if (maze.stats.darkCells > 0)
+            views.push_back({ maze.darkShot, maze.darkYaw });
+        // 6 标记墙：站到画了抓痕/手印的墙前
+        if (!maze.marks.empty()) {
+            const WallMark& wm = maze.marks[0];
+            static const int DX4[4] = { 1, -1, 0, 0 }, DZ4[4] = { 0, 0, 1, -1 };
+            int dx = DX4[wm.dir], dz = DZ4[wm.dir];
+            float vx = (wm.x + 0.5f) * Maze::CELL + dx * 1.0f;
+            float vz = (wm.z + 0.5f) * Maze::CELL + dz * 1.0f;
+            views.push_back({ glm::vec3(vx, maze.floorAt(vx, vz) + Maze::EYE, vz),
+                              (float)(std::atan2(dz, dx) * 180.0 / 3.14159265) });
         }
 
         std::system("if not exist build\\shots mkdir build\\shots");
         for (size_t v = 0; v < views.size(); v++) {
             camera.Position = views[v].pos;
             camera.Yaw = views[v].yaw;
-            camera.Pitch = 0.0f;
+            camera.Pitch = views[v].pitch;
+            camera.ProcessMouseMovement(0.0f, 0.0f); // 触发 Front/Right 重算
             firstMouse = true;
             for (int f = 0; f < 90; f++) { // 让频闪跑到不同相位再截
                 drawAll((float)glfwGetTime());
@@ -401,7 +422,7 @@ int main(int argc, char** argv)
 
     float lastFrame = 0.0f;
     int frames = 0;
-    float fpsTimer = 0.0f, lastT = 0.0f;
+    float fpsTimer = 0.0f;
     while (!glfwWindowShouldClose(window))
     {
         float t = (float)glfwGetTime();
